@@ -65,15 +65,29 @@ def _send_media_via_adapter(
             except TimeoutError:
                 future.cancel()
                 raise
-            raw = getattr(result, "raw_response", None)
-            if result and getattr(result, "success", False) and isinstance(raw, dict) and raw.get("ambiguous"):
+            raw = result.get("raw_response") if isinstance(result, dict) else getattr(result, "raw_response", None)
+            if isinstance(result, dict):
+                has_success = "success" in result
+                ok = bool(result.get("success")) if has_success else False
+                error_text = result.get("error", "unknown")
+            else:
+                has_success = hasattr(result, "success")
+                ok = bool(getattr(result, "success", False)) if has_success else False
+                error_text = getattr(result, "error", "unknown")
+            if ok and isinstance(raw, dict) and raw.get("ambiguous"):
                 # Sent but the ack was lost: possibly delivered, so never an error (a re-run
                 # would duplicate it); _live_send_media records the target as unverified.
                 job["_media_ack_lost"] = True
-            elif result and not getattr(result, "success", True):
+            elif not ok:
+                if result is None:
+                    reason = "no send result (adapter returned None)"
+                elif not has_success:
+                    reason = "send result has no success field"
+                else:
+                    reason = error_text
                 _note_target_error(
                     job_ref,
-                    f"media send failed for {media_path}: {getattr(result, 'error', 'unknown')}",
+                    f"media send failed for {media_path}: {reason}",
                     errors,
                 )
         except Exception as e:

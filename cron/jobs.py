@@ -1347,8 +1347,12 @@ def get_ticker_success_age() -> Optional[float]:
 
 def record_ticker_error(message: str) -> None:
     """Persist the latest tick failure so `cron status` (another process) can show WHY, not just
-    staleness."""
-    _write_marker("ticker_last_error", f"{time.time()}\n{message.strip()}\n", ".terr_")
+    staleness. The exception text is scrubbed before it reaches disk: the marker outlives the
+    failing tick and is read by status tooling like any other persisted error."""
+    from cron.jobs_error_text import sanitize_persisted_error
+
+    safe = sanitize_persisted_error(str(message or "").strip()) or ""
+    _write_marker("ticker_last_error", f"{time.time()}\n{safe}\n", ".terr_")
 
 
 def clear_ticker_error() -> None:
@@ -1850,8 +1854,12 @@ def create_job(
     if not prompt_text and not f["script"] and not normalized_skills:
         raise ValueError(EMPTY_PAYLOAD_ERROR)
     # Reject gateway-lifecycle commands (respawn loops) here, not just in the CLI: covers the tool.
+    # Every field that can carry executable text is scanned: monitor_script runs each tick too, and
+    # a caller-chosen interpreter disables the .py fast path (a file named python3 can be a shell).
     from cron.lifecycle_guard import check_gateway_lifecycle
-    check_gateway_lifecycle(prompt_text, f["script"])
+    check_gateway_lifecycle(
+        prompt_text, f["script"], f["monitor_script"], interpreter=f["interpreter"]
+    )
 
     label_source = (
         prompt_text
@@ -2110,6 +2118,16 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updated.get("monitor_url") or None,
                 bool(updated.get("no_agent")),
                 _normalize_job_optional_text(updated.get("script")))
+        if any(k in updates for k in ("prompt", "script", "monitor_script", "interpreter")):
+            # create_job enforces the lifecycle guard; an update must not be the side door around
+            # it. Scan the merged record (script files are re-read, so a replaced file is caught).
+            from cron.lifecycle_guard import check_gateway_lifecycle
+            check_gateway_lifecycle(
+                updated.get("prompt"),
+                updated.get("script"),
+                updated.get("monitor_script"),
+                interpreter=updated.get("interpreter"),
+            )
         if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(updated):
             raise ValueError(EMPTY_PAYLOAD_ERROR)
         if {"timezone", "grace_minutes"}.intersection(updates):
